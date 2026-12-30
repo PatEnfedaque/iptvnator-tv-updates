@@ -1,0 +1,122 @@
+name: Publish TV update
+
+on:
+    schedule:
+        - cron: '23 5 * * *'
+    workflow_dispatch:
+        inputs:
+            ref:
+                description: 'IPTVnator tag or branch (empty: latest release)'
+                default: ''
+
+concurrency: publish
+permissions: {}
+
+jobs:
+    check:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        outputs:
+            build: ${{ steps.pick.outputs.build }}
+            name: ${{ steps.pick.outputs.name }}
+            commit: ${{ steps.pick.outputs.commit }}
+            time: ${{ steps.pick.outputs.time }}
+        steps:
+            - id: pick
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  REF: ${{ inputs.ref }}
+              run: |
+                  set -euo pipefail
+                  upstream=repos/4gray/iptvnator
+                  ref="$REF"
+                  [ -n "$ref" ] || ref="$(gh api "$upstream/releases/latest" --jq .tag_name)"
+                  [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "Unexpected version name"; exit 1; }
+                  commit="$(gh api "$upstream/commits/$ref" --jq .sha)"
+                  time="$(date -d "$(gh api "$upstream/commits/$commit" --jq .commit.committer.date)" +%s)"
+                  published="$(gh api "repos/$GITHUB_REPOSITORY/contents/update.json?ref=tv-updates" \
+                      -H 'Accept: application/vnd.github.raw+json' 2>/dev/null | jq -r '.time // 0' 2>/dev/null || true)"
+                  [[ "$published" =~ ^[0-9]+$ ]] || published=0
+                  build=false
+                  if [ "$time" -gt "$published" ]; then build=true; fi
+                  name="$ref"
+                  [[ "$ref" == v* ]] || name="$ref ${commit:0:7}"
+                  echo "$name ($commit): build=$build"
+                  { echo "build=$build"; echo "name=$name"; echo "commit=$commit"; echo "time=$time"; } >> "$GITHUB_OUTPUT"
+
+    # Runs IPTVnator's code, so it gets no write access.
+    build:
+        needs: check
+        if: needs.check.outputs.build == 'true'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  path: updater
+                  persist-credentials: false
+            - uses: actions/checkout@v7
+              with:
+                  repository: 4gray/iptvnator
+                  ref: ${{ needs.check.outputs.commit }}
+                  path: app
+                  persist-credentials: false
+            - uses: actions/setup-node@v7.2.0
+              with:
+                  node-version-file: app/.nvmrc
+            - name: Build the TV app
+              working-directory: app
+              env:
+                  NX_DAEMON: 'false'
+                  NX_NO_CLOUD: 'true'
+              run: |
+                  npm install --global "$(node -p 'require("./package.json").packageManager.split("+")[0]')"
+                  pnpm install --frozen-lockfile --ignore-scripts
+                  pnpm nx run tv:verify-build
+            - name: Create the update
+              env:
+                  NAME: ${{ needs.check.outputs.name }}
+                  COMMIT: ${{ needs.check.outputs.commit }}
+                  TIME: ${{ needs.check.outputs.time }}
+              run: node updater/tools/make-update.mjs app/dist/tv-tizen-input update "$NAME" "$COMMIT" "$TIME"
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: update
+                  path: update
+                  if-no-files-found: error
+
+    publish:
+        needs: build
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/download-artifact@v8
+              with:
+                  name: update
+                  path: update
+            - name: Replace the tv-updates branch
+              working-directory: update
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  git init -q -b tv-updates
+                  git config user.name github-actions
+                  git config user.email github-actions@users.noreply.github.com
+                  git add .
+                  git commit -qm "$(jq -r .name update.json)"
+                  gh auth setup-git
+                  git push -f "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" tv-updates
+
+    # GitHub pauses schedules after 60 days without activity in a repository.
+    keep-schedule:
+        if: github.event_name == 'schedule'
+        runs-on: ubuntu-latest
+        permissions:
+            actions: write
+        steps:
+            - env:
+                  GH_TOKEN: ${{ github.token }}
+              run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/publish.yml/enable"
